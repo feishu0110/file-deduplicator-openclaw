@@ -32,6 +32,14 @@ test_folder/
 test_folder_comprehensive/
 *.pyc
 
+# 公众号相关文件
+公众号*.md
+公众号*.png
+文章标题图.png
+测试报告.md
+图片使用说明.md
+项目说明.md
+
 # 生成的图片（如果不想提交）
 # 公众号封面.png
 # 公众号封面_手机版.png
