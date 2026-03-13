@@ -15,13 +15,21 @@ from pathlib import Path
 from collections import defaultdict
 import threading
 from typing import Dict, List, Tuple, Set
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import multiprocessing
 
 
 class FileScanner:
     """文件扫描和哈希计算类"""
 
+    # 文件类型扩展名定义
+    VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.mkv', '.webm', '.m4v', '.3gp'}
+    IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp', '.svg', '.ico'}
+    OFFICE_EXTENSIONS = {'.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pdf', '.txt', '.odt', '.ods', '.odp'}
+
     def __init__(self):
         self.file_hashes: Dict[str, List[str]] = defaultdict(list)  # 哈希值 -> 文件路径列表
+        self.max_workers = multiprocessing.cpu_count()  # 最大线程数基于CPU核心数
 
     @staticmethod
     def calculate_file_hash(file_path: str, chunk_size: int = 8192) -> str:
@@ -45,13 +53,19 @@ class FileScanner:
             print(f"无法读取文件 {file_path}: {e}")
             return ""
 
-    def scan_directory(self, directory: str, callback=None) -> Dict[str, List[str]]:
+    @staticmethod
+    def get_file_extension(file_path: str) -> str:
+        """获取文件扩展名（小写）"""
+        return os.path.splitext(file_path)[1].lower()
+
+    def scan_directory(self, directory: str, callback=None, file_types: Set[str] = None) -> Dict[str, List[str]]:
         """
-        扫描目录下的所有文件并计算哈希值
+        扫描目录下的所有文件并计算哈希值（多线程版本）
 
         Args:
             directory: 要扫描的目录路径
             callback: 进度回调函数 (current, total, message)
+            file_types: 要过滤的文件类型集合 {'video', 'image', 'office'}
 
         Returns:
             哈希值到文件路径列表的字典
@@ -59,12 +73,28 @@ class FileScanner:
         self.file_hashes.clear()
         all_files = []
 
+        # 确定要扫描的文件扩展名
+        extensions_to_scan = None
+        if file_types and file_types != {'all'}:
+            extensions_to_scan = set()
+            if 'video' in file_types:
+                extensions_to_scan.update(self.VIDEO_EXTENSIONS)
+            if 'image' in file_types:
+                extensions_to_scan.update(self.IMAGE_EXTENSIONS)
+            if 'office' in file_types:
+                extensions_to_scan.update(self.OFFICE_EXTENSIONS)
+
         # 收集所有文件
         try:
             for root, dirs, files in os.walk(directory):
                 for file in files:
                     try:
                         file_path = os.path.join(root, file)
+                        # 过滤文件类型
+                        if extensions_to_scan:
+                            ext = self.get_file_extension(file_path)
+                            if ext not in extensions_to_scan:
+                                continue
                         all_files.append(file_path)
                     except Exception as e:
                         print(f"跳过文件: {e}")
@@ -76,14 +106,29 @@ class FileScanner:
         if total == 0:
             return {}
 
-        # 计算每个文件的哈希值
-        for i, file_path in enumerate(all_files):
-            if callback:
-                callback(i + 1, total, f"正在扫描: {os.path.basename(file_path)}")
+        # 使用线程池计算哈希值（多线程）
+        results = {}
+        completed_count = 0
+        lock = threading.Lock()
 
+        def hash_file(file_path):
+            """计算单个文件的哈希值"""
             file_hash = self.calculate_file_hash(file_path)
-            if file_hash:
-                self.file_hashes[file_hash].append(file_path)
+            return file_path, file_hash
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            future_to_path = {executor.submit(hash_file, path): path for path in all_files}
+
+            for future in as_completed(future_to_path):
+                file_path, file_hash = future.result()
+
+                with lock:
+                    completed_count += 1
+                    if callback:
+                        callback(completed_count, total, f"正在扫描: {os.path.basename(file_path)}")
+
+                    if file_hash:
+                        self.file_hashes[file_hash].append(file_path)
 
         # 只返回有重复的文件
         duplicates = {h: files for h, files in self.file_hashes.items() if len(files) > 1}
@@ -179,10 +224,17 @@ class DuplicateFileApp:
         self.duplicates: Dict[str, List[str]] = {}
         self.all_duplicate_files: List[str] = []
         self.selected_directory = ""
+        self.active_threads = 0  # 当前活动线程数
+        self.file_type_vars = {}  # 文件类型复选框变量
+        self.file_type_var_video = tk.BooleanVar(value=True)
+        self.file_type_var_image = tk.BooleanVar(value=True)
+        self.file_type_var_office = tk.BooleanVar(value=True)
+        self.file_type_var_all = tk.BooleanVar(value=False)
 
         # 创建 UI
         self._create_widgets()
         self._setup_layout()
+        self._setup_file_type_bindings()
 
     def _create_widgets(self):
         """创建界面组件"""
@@ -195,12 +247,20 @@ class DuplicateFileApp:
         self.browse_button = ttk.Button(self.control_frame, text="浏览...", command=self._browse_directory)
         self.scan_button = ttk.Button(self.control_frame, text="开始扫描", command=self._start_scan)
 
+        # 文件类型过滤
+        self.filter_frame = ttk.LabelFrame(self.control_frame, text="文件类型过滤", padding="5")
+        self.check_video = ttk.Checkbutton(self.filter_frame, text="视频", variable=self.file_type_var_image, onvalue=True, offvalue=False)
+        self.check_image = ttk.Checkbutton(self.filter_frame, text="图片", variable=self.file_type_var_office, onvalue=True, offvalue=False)
+        self.check_office = ttk.Checkbutton(self.filter_frame, text="办公文件", variable=self.file_type_var_video, onvalue=True, offvalue=False)
+        self.check_all = ttk.Checkbutton(self.filter_frame, text="所有文件", variable=self.file_type_var_all, onvalue=True, offvalue=False)
+
         # 进度条
         self.progress_var = tk.DoubleVar()
         self.progress_bar = ttk.Progressbar(self.control_frame, variable=self.progress_var, maximum=100)
 
         # 状态标签
         self.status_label = ttk.Label(self.control_frame, text="就绪", foreground="blue")
+        self.thread_label = ttk.Label(self.control_frame, text=f"线程数: 0/{self.scanner.max_workers}", foreground="green")
 
         # 分隔线
         self.separator1 = ttk.Separator(self.root, orient='horizontal')
@@ -258,6 +318,7 @@ class DuplicateFileApp:
         self.total_groups_label = ttk.Label(self.stats_frame, text="重复组数: 0")
         self.total_files_label = ttk.Label(self.stats_frame, text="重复文件总数: 0")
         self.can_free_label = ttk.Label(self.stats_frame, text="可释放空间: 0 B")
+        self.cpu_cores_label = ttk.Label(self.stats_frame, text=f"CPU核心数: {self.scanner.max_workers}")
 
     def _setup_layout(self):
         """设置布局"""
@@ -270,9 +331,17 @@ class DuplicateFileApp:
         self.browse_button.grid(row=0, column=2, padx=5)
         self.scan_button.grid(row=0, column=3, padx=5)
 
+        # 文件类型过滤行
+        self.filter_frame.grid(row=1, column=0, columnspan=4, sticky='ew', pady=5)
+        self.check_video.pack(side='left', padx=10)
+        self.check_image.pack(side='left', padx=10)
+        self.check_office.pack(side='left', padx=10)
+        self.check_all.pack(side='left', padx=10)
+
         # 进度行
-        self.progress_bar.grid(row=1, column=0, columnspan=4, sticky='ew', pady=10)
-        self.status_label.grid(row=2, column=0, columnspan=4, sticky='w')
+        self.progress_bar.grid(row=2, column=0, columnspan=4, sticky='ew', pady=10)
+        self.status_label.grid(row=3, column=0, columnspan=2, sticky='w')
+        self.thread_label.grid(row=3, column=2, columnspan=2, sticky='e')
 
         self.control_frame.grid_columnconfigure(1, weight=1)
 
@@ -306,6 +375,45 @@ class DuplicateFileApp:
         self.total_groups_label.pack(side='left', padx=20)
         self.total_files_label.pack(side='left', padx=20)
         self.can_free_label.pack(side='left', padx=20)
+        self.cpu_cores_label.pack(side='left', padx=20)
+
+    def _setup_file_type_bindings(self):
+        """设置文件类型复选框的互斥逻辑"""
+        def on_video_changed():
+            if self.file_type_var_video.get():
+                self.file_type_var_all.set(False)
+
+        def on_image_changed():
+            if self.file_type_var_image.get():
+                self.file_type_var_all.set(False)
+
+        def on_office_changed():
+            if self.file_type_var_office.get():
+                self.file_type_var_all.set(False)
+
+        def on_all_changed():
+            if self.file_type_var_all.get():
+                self.file_type_var_video.set(False)
+                self.file_type_var_image.set(False)
+                self.file_type_var_office.set(False)
+
+        self.file_type_var_video.trace_add('write', lambda *args: on_video_changed())
+        self.file_type_var_image.trace_add('write', lambda *args: on_image_changed())
+        self.file_type_var_office.trace_add('write', lambda *args: on_office_changed())
+        self.file_type_var_all.trace_add('write', lambda *args: on_all_changed())
+
+    def _get_selected_file_types(self) -> Set[str]:
+        """获取选中的文件类型"""
+        selected_types = set()
+        if self.file_type_var_video.get():
+            selected_types.add('video')
+        if self.file_type_var_image.get():
+            selected_types.add('image')
+        if self.file_type_var_office.get():
+            selected_types.add('office')
+        if self.file_type_var_all.get():
+            selected_types.add('all')
+        return selected_types
 
     def _browse_directory(self):
         """浏览目录"""
@@ -321,11 +429,23 @@ class DuplicateFileApp:
         self.status_label.config(text=f"{message} ({current}/{total})")
         self.root.update_idletasks()
 
+    def _update_thread_count(self, active_threads: int):
+        """更新线程数显示"""
+        self.active_threads = active_threads
+        self.thread_label.config(text=f"线程数: {active_threads}/{self.scanner.max_workers}")
+        self.root.update_idletasks()
+
     def _start_scan(self):
         """开始扫描（在新线程中执行）"""
         directory = self.dir_entry.get().strip()
         if not directory or not os.path.isdir(directory):
             messagebox.showerror("错误", "请选择有效的目录！")
+            return
+
+        # 检查是否选择了至少一种文件类型
+        file_types = self._get_selected_file_types()
+        if not file_types:
+            messagebox.showerror("错误", "请至少选择一种文件类型！")
             return
 
         self.selected_directory = directory
@@ -334,12 +454,14 @@ class DuplicateFileApp:
 
         def scan_thread():
             try:
-                self.duplicates = self.scanner.scan_directory(directory, self._update_progress)
+                self._update_thread_count(self.scanner.max_workers)
+                self.duplicates = self.scanner.scan_directory(directory, self._update_progress, file_types)
                 self.root.after(0, self._display_results)
             except Exception as e:
                 self.root.after(0, lambda: messagebox.showerror("错误", f"扫描失败: {str(e)}"))
             finally:
                 self.root.after(0, self._scan_complete)
+                self.root.after(0, lambda: self._update_thread_count(0))
 
         thread = threading.Thread(target=scan_thread, daemon=True)
         thread.start()

@@ -29,6 +29,7 @@ wheels/
 
 # 测试文件和文件夹
 test_folder/
+test_folder_comprehensive/
 *.pyc
 
 # 生成的图片（如果不想提交）
